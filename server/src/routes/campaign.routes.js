@@ -13,6 +13,7 @@ import {
   sendCampaignTest,
   computeCampaignAttribution,
   resolveSegment,
+  resolveSegmentRecipients,
 } from '../services/campaign.service.js';
 import { listOrdersForBroadcast } from '../services/tiendanube.service.js';
 
@@ -41,11 +42,16 @@ router.get('/meta-info', (req, res) => {
 // función que usa el envío real, así el conteo que ve el agente es exacto.
 router.post('/preview-segment', async (req, res) => {
   try {
-    const recipients = await resolveSegment(req.body.segment ?? {});
+    const segment = req.body.segment ?? {};
+    const recipients = await resolveSegment(segment);
     const whatsappOnly = recipients.filter(c => c.channel === 'whatsapp');
+    // Con "al azar" el envío sortea al mandar; acá sólo se informa cuántos van.
+    const limit = Math.floor(Number(segment.randomLimit)) || 0;
     res.json({
       total: recipients.length,
-      whatsappCount: whatsappOnly.length,
+      whatsappCount: limit > 0 ? Math.min(limit, whatsappOnly.length) : whatsappOnly.length,
+      whatsappAvailable: whatsappOnly.length,
+      random: limit > 0 && limit < whatsappOnly.length,
       sample: whatsappOnly.slice(0, 10).map(c => ({ contactId: c.contactId, contactName: c.contactName })),
     });
   } catch (err) {

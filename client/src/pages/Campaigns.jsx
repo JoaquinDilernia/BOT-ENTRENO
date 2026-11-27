@@ -11,7 +11,7 @@ import CampaignOrderPicker from './CampaignOrderPicker';
 
 const STATUS_LABEL = { pending_template: 'Esperando aprobación', template_rejected: 'Plantilla rechazada', draft: 'Borrador', sending: 'Enviando…', sent: 'Enviada' };
 const STATUS_CLASS = { pending_template: 'statusSending', template_rejected: 'statusRejected', draft: 'statusDraft', sending: 'statusSending', sent: 'statusSent' };
-const EMPTY_SEGMENT = { q: '', channel: '', tags: [], hasOrders: false, spentMin: '', spentMonths: '12', product: '', productMonths: '12', orderCountMin: '', lastOrderMaxDays: '', lastOrderMinDays: '', excludeRecentChatHours: '' };
+const EMPTY_SEGMENT = { q: '', channel: '', tags: [], hasOrders: false, spentMin: '', spentMonths: '12', product: '', productMonths: '12', orderCountMin: '', lastOrderMaxDays: '', lastOrderMinDays: '', excludeRecentChatHours: '', excludeBroadcastDays: '', randomLimit: '' };
 // mode = de dónde sale el mensaje (plantilla aprobada / nueva);
 // recipientMode = a quién va (pedidos elegidos de Tienda Nube / segmento).
 const DEFAULT_FORM = { name: '', mode: 'existing', recipientMode: 'orders', templateId: '', targetUrl: '', segment: { ...EMPTY_SEGMENT } };
@@ -483,6 +483,42 @@ export default function Campaigns() {
                 />
                 hs
               </label>
+              <label className={styles.ordersFilterLabel}>
+                <input
+                  type="checkbox"
+                  checked={!!form.segment.excludeBroadcastDays}
+                  onChange={e => setSegment({ excludeBroadcastDays: e.target.checked ? '7' : '' })}
+                />
+                No mandar a quienes recibieron una difusión en los últimos
+                <input
+                  className={styles.advInput}
+                  type="number"
+                  min="1"
+                  value={form.segment.excludeBroadcastDays}
+                  onChange={e => setSegment({ excludeBroadcastDays: e.target.value })}
+                  placeholder="7"
+                  style={{ width: 56, margin: '0 4px' }}
+                />
+                días
+              </label>
+              <label className={styles.ordersFilterLabel}>
+                <input
+                  type="checkbox"
+                  checked={!!form.segment.randomLimit}
+                  onChange={e => setSegment({ randomLimit: e.target.checked ? '1500' : '' })}
+                />
+                Mandar sólo a
+                <input
+                  className={styles.advInput}
+                  type="number"
+                  min="1"
+                  value={form.segment.randomLimit}
+                  onChange={e => setSegment({ randomLimit: e.target.value })}
+                  placeholder="1500"
+                  style={{ width: 80, margin: '0 4px' }}
+                />
+                contactos al azar
+              </label>
 
               <div className={styles.advPanel}>
                 <p className={styles.advTitle}>Segmentar por compras de Tienda Nube (opcional)</p>
@@ -527,7 +563,11 @@ export default function Campaigns() {
               )}
               <p className={styles.previewCount}>
                 {previewing ? 'Calculando…' : preview ? (
+                  preview.random ? (
+                  <>🎲 <strong>{preview.whatsappCount}</strong> contactos de WhatsApp elegidos al azar (de {preview.whatsappAvailable} que cumplen el filtro). El sorteo se hace al enviar.</>
+                ) : (
                   <>📤 <strong>{preview.whatsappCount}</strong> contactos de WhatsApp van a recibir este mensaje{preview.total !== preview.whatsappCount ? ` (de ${preview.total} en el segmento)` : ''}.</>
+                )
                 ) : ''}
               </p>
               <CostEstimate

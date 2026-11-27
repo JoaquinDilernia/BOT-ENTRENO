@@ -179,3 +179,15 @@ test('legacyInterpolate (ENTRENO): {{pedido}} = números elegidos, {{pedidos}} =
   const contact = { contactName: 'Ana', orderNumbers: ['24382', '24381'], tnOrderCount: 5 };
   assert.equal(legacyInterpolate('{{pedido}} / {{pedidos}}', contact, null), '#24382, #24381 / 5');
 });
+
+test('pickRandom: n al azar sin repetir; sin n o n >= total devuelve todo', async () => {
+  const { pickRandom } = await import('./campaignMessage.js');
+  const list = Array.from({ length: 100 }, (_, i) => ({ contactId: String(i) }));
+  const picked = pickRandom(list, 30);
+  assert.equal(picked.length, 30);
+  assert.equal(new Set(picked.map(c => c.contactId)).size, 30);
+  assert.equal(list.length, 100); // no toca la original
+  assert.equal(pickRandom(list, '').length, 100);
+  assert.equal(pickRandom(list, 500).length, 100);
+  assert.equal(pickRandom(list, null).length, 100);
+});

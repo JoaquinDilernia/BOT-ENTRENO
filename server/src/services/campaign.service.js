@@ -6,7 +6,7 @@ import { getOrCreateConversation, appendMessage, updateMessageStatus, getRecentC
 import { sendWhatsAppTemplate, uploadMetaMedia, uploadTemplateSampleImage, ensureWhatsAppImageSize, normalizeHeaderImage } from './meta.service.js';
 import { createTemplate, syncTemplateStatus } from './template.service.js';
 import { TEMPLATE_VARS, sampleValues } from './templateVars.js';
-import { validateComposer, buildRecipientMessage, assertSendable, parseTestPhones, mergeContactsByPhone, excludeRecentChats } from './campaignMessage.js';
+import { validateComposer, buildRecipientMessage, assertSendable, parseTestPhones, mergeContactsByPhone, excludeRecentChats, pickRandom } from './campaignMessage.js';
 import { toWaContactId } from './phone.js';
 import { getPaidOrdersSince } from './tiendanube.service.js';
 import { addUtm, slugCampaign, attributeOrders, ATTRIBUTION_WINDOW_DAYS } from './attribution.js';
@@ -146,9 +146,27 @@ export async function resolveSegment(segment = {}) {
   const contacts = mergeContactsByPhone(await listCustomers(segmentToFilters(segment)));
   // "No molestar a quien está hablando": saca a quienes escribieron hace poco
   // (puede que estén en medio de una consulta con el bot o un agente).
+  let result = contacts;
   const hours = Number(segment.excludeRecentChatHours);
-  if (!hours || hours <= 0) return contacts;
-  return excludeRecentChats(contacts, await getRecentClientContactIds(hours));
+  if (hours > 0) result = excludeRecentChats(result, await getRecentClientContactIds(hours));
+  // "No saturar": saca a quienes ya recibieron una difusión hace poco (sirve
+  // para mandar de a tandas al azar sin repetirle a la misma gente).
+  const days = Number(segment.excludeBroadcastDays);
+  if (days > 0) result = excludeRecentChats(result, await getRecentBroadcastContactIds(days));
+  return result;
+}
+
+/** Destinatarios reales (no pruebas) de difusiones en los últimos `days` días. */
+async function getRecentBroadcastContactIds(days) {
+  const cutoff = new Date(Date.now() - days * 24 * 3600 * 1000);
+  const snap = await getDb().collection(SENDS).where('sentAt', '>=', cutoff).select('contactId', 'status').get();
+  return new Set(snap.docs.filter(d => d.data().status !== 'error').map(d => d.data().contactId));
+}
+
+/** Los de WhatsApp del segmento y, si se pidió, una muestra al azar de ellos. */
+export async function resolveSegmentRecipients(segment = {}) {
+  const all = (await resolveSegment(segment)).filter(c => c.channel === 'whatsapp');
+  return { available: all.length, recipients: pickRandom(all, segment.randomLimit) };
 }
 
 const num = (v) => (v === '' || v === null || v === undefined || isNaN(Number(v)) ? null : Number(v));
@@ -221,6 +239,8 @@ function buildCampaignDoc({ name, templateName, language, category, paramsTempla
       lastOrderMaxDays: num(segment?.lastOrderMaxDays),
       lastOrderMinDays: num(segment?.lastOrderMinDays),
       excludeRecentChatHours: num(segment?.excludeRecentChatHours),
+      excludeBroadcastDays: num(segment?.excludeBroadcastDays),
+      randomLimit: num(segment?.randomLimit),
     },
     // Modo "pedidos": lista fija elegida en el panel (ignora el segmento).
     source: orderRecipients ? 'orders' : 'segment',
@@ -384,7 +404,7 @@ export async function sendCampaign(campaignId, publicBaseUrl) {
   const trackedUrl = addUtm(campaign.targetUrl, { campaignSlug: slugCampaign(campaign.name) });
   const recipients = campaign.source === 'orders'
     ? (campaign.recipients ?? []).map(r => ({ ...r }))
-    : (await resolveSegment(campaign.segment)).filter(c => c.channel === 'whatsapp');
+    : (await resolveSegmentRecipients(campaign.segment)).recipients;
 
   await db.collection(CAMPAIGNS).doc(campaignId).update({
     status: 'sending',

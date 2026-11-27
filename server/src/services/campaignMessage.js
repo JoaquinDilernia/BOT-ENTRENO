@@ -151,3 +151,16 @@ export function excludeRecentChats(contacts, recentIds) {
     return !canon.has(toWaContactId(c.contactId) ?? c.contactId);
   });
 }
+
+/** Elige `n` contactos al azar (Fisher-Yates sobre una copia). Sin `n` o con
+    n >= total devuelve la lista entera. `random` es inyectable para tests. */
+export function pickRandom(contacts, n, random = Math.random) {
+  const limit = Math.floor(Number(n));
+  if (!limit || limit <= 0 || limit >= contacts.length) return contacts;
+  const copy = [...contacts];
+  for (let i = copy.length - 1; i > 0; i--) {
+    const j = Math.floor(random() * (i + 1));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy.slice(0, limit);
+}
