@@ -2,9 +2,14 @@ import crypto from 'crypto';
 import admin from 'firebase-admin';
 import { getDb } from './firebase.service.js';
 import { listCustomers } from './customer.service.js';
-import { getOrCreateConversation, appendMessage, updateMessageStatus } from './conversation.service.js';
-import { sendWhatsAppTemplate } from './meta.service.js';
+import { getOrCreateConversation, appendMessage, updateMessageStatus, getRecentClientContactIds } from './conversation.service.js';
+import { sendWhatsAppTemplate, uploadMetaMedia, uploadTemplateSampleImage, ensureWhatsAppImageSize, normalizeHeaderImage } from './meta.service.js';
+import { createTemplate, syncTemplateStatus } from './template.service.js';
+import { TEMPLATE_VARS, sampleValues } from './templateVars.js';
+import { validateComposer, buildRecipientMessage, assertSendable, parseTestPhones, mergeContactsByPhone, excludeRecentChats } from './campaignMessage.js';
 import { toWaContactId } from './phone.js';
+import { getPaidOrdersSince } from './tiendanube.service.js';
+import { addUtm, slugCampaign, attributeOrders, ATTRIBUTION_WINDOW_DAYS } from './attribution.js';
 
 const CAMPAIGNS = 'bot-entreno_campaigns';
 const SENDS = 'bot-entreno_campaign_sends';
@@ -20,7 +25,7 @@ function makeShortCode() {
   return crypto.randomBytes(4).toString('hex'); // 8 chars, suficiente para el volumen de una difusión
 }
 
-async function createShortLink({ targetUrl, campaignId, contactId }) {
+export async function createShortLink({ targetUrl, campaignId, contactId }) {
   const db = getDb();
   const code = makeShortCode();
   await db.collection(LINKS).doc(code).set({
@@ -115,9 +120,8 @@ export async function getCampaignSends(campaignId) {
   return snap.docs.map(d => d.data());
 }
 
-/** Resuelve cuántos/quiénes matchean un segmento — usado tanto para la
-    previsualización como para el envío real, así el conteo que ve el agente
-    antes de mandar es exactamente la lista que va a recibir el mensaje. */
+// Campos de segmento que se pasan tal cual a listCustomers (texto + canal +
+// tags + todos los filtros de compras de Tienda Nube).
 function segmentToFilters(segment = {}) {
   return {
     q: segment.q,
@@ -138,15 +142,23 @@ function segmentToFilters(segment = {}) {
     previsualización como para el envío real, así el conteo que ve el agente
     antes de mandar es exactamente la lista que va a recibir el mensaje. */
 export async function resolveSegment(segment = {}) {
-  return listCustomers(segmentToFilters(segment));
+  // Unido por teléfono canónico: si no, una persona con dos fichas recibe la difusión dos veces.
+  const contacts = mergeContactsByPhone(await listCustomers(segmentToFilters(segment)));
+  // "No molestar a quien está hablando": saca a quienes escribieron hace poco
+  // (puede que estén en medio de una consulta con el bot o un agente).
+  const hours = Number(segment.excludeRecentChatHours);
+  if (!hours || hours <= 0) return contacts;
+  return excludeRecentChats(contacts, await getRecentClientContactIds(hours));
 }
+
+const num = (v) => (v === '' || v === null || v === undefined || isNaN(Number(v)) ? null : Number(v));
 
 const MAX_ORDER_RECIPIENTS = 2000;
 
 /**
  * Destinatarios elegidos a mano desde los pedidos de Tienda Nube. Agrupa por
  * teléfono canónico: si la misma persona tiene 2 pedidos elegidos recibe UN
- * solo mensaje, y {{pedido}} lista los dos números ("#24382, #24381").
+ * solo mensaje, y {{nro_pedido}} lista los dos números ("#24382, #24381").
  * Los pedidos sin teléfono válido se descartan (y se informan).
  */
 export function buildOrderRecipients(orders = []) {
@@ -167,31 +179,34 @@ export function buildOrderRecipients(orders = []) {
   return { recipients: [...byContact.values()], skipped };
 }
 
-export async function createCampaign({ name, templateName, language, category, paramsTemplate, targetUrl, segment, orders, createdBy }) {
-  if (!name?.trim() || !templateName?.trim()) {
-    const e = new Error('name y templateName son requeridos');
-    e.status = 400;
-    throw e;
+/** Valida y agrupa los pedidos elegidos; null si la difusión es por segmento. */
+function resolveOrderRecipients(orders) {
+  if (!Array.isArray(orders)) return null;
+  if (orders.length > MAX_ORDER_RECIPIENTS) {
+    const e = new Error(`Máximo ${MAX_ORDER_RECIPIENTS} pedidos por difusión`); e.status = 400; throw e;
   }
-  let orderRecipients = null;
-  let skippedOrders = [];
-  if (Array.isArray(orders)) {
-    if (orders.length > MAX_ORDER_RECIPIENTS) {
-      const e = new Error(`Máximo ${MAX_ORDER_RECIPIENTS} pedidos por difusión`); e.status = 400; throw e;
-    }
-    ({ recipients: orderRecipients, skipped: skippedOrders } = buildOrderRecipients(orders));
-    if (orderRecipients.length === 0) {
-      const e = new Error('Ninguno de los pedidos elegidos tiene un teléfono válido'); e.status = 400; throw e;
-    }
+  const { recipients, skipped } = buildOrderRecipients(orders);
+  if (recipients.length === 0) {
+    const e = new Error('Ninguno de los pedidos elegidos tiene un teléfono válido'); e.status = 400; throw e;
   }
-  const db = getDb();
-  const num = (v) => (v === '' || v === null || v === undefined || isNaN(Number(v)) ? null : Number(v));
-  const doc = {
+  return { recipients, skipped };
+}
+
+function buildCampaignDoc({ name, templateName, language, category, paramsTemplate, targetUrl, segment, createdBy,
+  varOrder = null, linkMode = null, templateHasImage = false, headerImage = null, status = 'draft', templateStatus = 'APPROVED',
+  orderRecipients = null }) {
+  return {
     name: name.trim(),
     templateName: templateName.trim(),
     language: language || 'es_AR',
     category: category ?? null,
     paramsTemplate: Array.isArray(paramsTemplate) ? paramsTemplate : [],
+    varOrder: Array.isArray(varOrder) ? varOrder : null,
+    linkMode: linkMode ?? null,
+    templateHasImage: !!templateHasImage,
+    headerImage,
+    templateStatus,
+    templateRejectedReason: null,
     targetUrl: targetUrl?.trim() || null,
     segment: {
       q: segment?.q ?? null,
@@ -205,19 +220,131 @@ export async function createCampaign({ name, templateName, language, category, p
       orderCountMin: num(segment?.orderCountMin),
       lastOrderMaxDays: num(segment?.lastOrderMaxDays),
       lastOrderMinDays: num(segment?.lastOrderMinDays),
+      excludeRecentChatHours: num(segment?.excludeRecentChatHours),
     },
     // Modo "pedidos": lista fija elegida en el panel (ignora el segmento).
     source: orderRecipients ? 'orders' : 'segment',
-    recipients: orderRecipients,
-    skippedOrders,
-    status: 'draft',
+    recipients: orderRecipients?.recipients ?? null,
+    skippedOrders: orderRecipients?.skipped ?? [],
+    status,
     createdBy: createdBy ?? null,
     createdAt: new Date(),
     sentAt: null,
-    stats: { total: orderRecipients?.length ?? 0, sent: 0, failed: 0, delivered: 0, read: 0, clicked: 0 },
+    stats: { total: orderRecipients?.recipients.length ?? 0, sent: 0, failed: 0, delivered: 0, read: 0, clicked: 0 },
   };
-  const ref = await db.collection(CAMPAIGNS).add(doc);
+}
+
+export async function createCampaign(input) {
+  if (!input.name?.trim() || !input.templateName?.trim()) {
+    const e = new Error('name y templateName son requeridos');
+    e.status = 400;
+    throw e;
+  }
+  // Plantilla con botón/link en texto pero sin URL destino: manda "-" o un
+  // botón sin parámetro a todos los destinatarios — Meta rechaza el envío.
+  if ((input.linkMode === 'button' || input.linkMode === 'text') && !input.targetUrl?.trim()) {
+    const e = new Error('Esta plantilla lleva link: cargá la URL destino');
+    e.status = 400;
+    throw e;
+  }
+  const doc = buildCampaignDoc({ ...input, orderRecipients: input.orderRecipients ?? resolveOrderRecipients(input.orders) });
+  const ref = await getDb().collection(CAMPAIGNS).add(doc);
   return { id: ref.id, ...doc };
+}
+
+async function prepareImage(file) {
+  if (!file) return null;
+  const sized = await ensureWhatsAppImageSize(file.buffer, file.mimetype);
+  return normalizeHeaderImage(sized.buffer, sized.mimeType);
+}
+
+/** Envuelve uploadTemplateSampleImage/uploadMetaMedia: si Meta rechaza la
+    imagen, el error de axios (network-ish, sin .status) no le sirve de nada
+    al agente — acá se convierte en un 502 con el motivo que dio Meta. */
+async function uploadImageToMeta(uploadFn) {
+  try {
+    return await uploadFn();
+  } catch (err) {
+    const detail = err.response?.data?.error?.error_user_msg ?? err.response?.data?.error?.message ?? err.message;
+    const e = new Error(`No se pudo subir la imagen a Meta: ${detail}`);
+    e.status = 502;
+    throw e;
+  }
+}
+
+/** Difusión + plantilla nueva en un solo paso. Si Meta rechaza la plantilla
+    no se crea nada (createTemplate strict) y el error vuelve al formulario. */
+export async function createCampaignWithTemplate({ data, imageFile, publicBaseUrl, createdBy }) {
+  const { name, templateName, category, bodyText, linkMode, buttonText, targetUrl, segment, orders } = data ?? {};
+  if (!name?.trim()) { const e = new Error('El nombre de la difusión es obligatorio'); e.status = 400; throw e; }
+  const { body, order } = validateComposer({ templateName, bodyText, linkMode, buttonText, targetUrl, publicBaseUrl });
+  if (order.includes('nro_pedido') && !Array.isArray(orders)) {
+    const e = new Error('{{nro_pedido}} sólo se puede usar al mandar a pedidos de Tienda Nube'); e.status = 400; throw e;
+  }
+  const orderRecipients = resolveOrderRecipients(orders);
+
+  const image = await prepareImage(imageFile);
+  let handle = null;
+  let mediaId = null;
+  if (image) {
+    handle = await uploadImageToMeta(() => uploadTemplateSampleImage(image.buffer, image.mimeType));
+    mediaId = await uploadImageToMeta(() => uploadMetaMedia(image.buffer, image.mimeType));
+  }
+
+  const labels = Object.fromEntries(TEMPLATE_VARS.map(v => [v.key, v.label]));
+  const tpl = await createTemplate({
+    name: templateName,
+    displayName: name,
+    bodyText: body,
+    language: 'es_AR',
+    category: category === 'UTILITY' ? 'UTILITY' : 'MARKETING',
+    params: order.map(k => labels[k]),
+    bodyExamples: sampleValues(order),
+    header: handle ? { format: 'IMAGE', handle } : null,
+    button: linkMode === 'button' ? { text: buttonText.trim(), urlBase: publicBaseUrl } : null,
+    varOrder: order,
+    linkMode,
+    strict: true,
+  });
+
+  const approved = tpl.metaStatus === 'APPROVED';
+  return createCampaign({
+    name, templateName, language: 'es_AR', category: tpl.category,
+    paramsTemplate: [], varOrder: order, linkMode,
+    targetUrl: linkMode === 'none' ? null : targetUrl,
+    segment, createdBy, orderRecipients,
+    templateHasImage: !!handle,
+    headerImage: mediaId ? { mediaId, uploadedAt: new Date() } : null,
+    status: approved ? 'draft' : 'pending_template',
+    templateStatus: tpl.metaStatus,
+  });
+}
+
+export async function setCampaignImage(campaignId, imageFile) {
+  const campaign = await getCampaign(campaignId);
+  if (!campaign) { const e = new Error('Campaña no encontrada'); e.status = 404; throw e; }
+  if (!['draft', 'pending_template'].includes(campaign.status)) {
+    const e = new Error('Sólo se puede cambiar la imagen antes de enviar'); e.status = 409; throw e;
+  }
+  if (!imageFile) { const e = new Error('No se recibió la imagen'); e.status = 400; throw e; }
+  const image = await prepareImage(imageFile);
+  const mediaId = await uploadImageToMeta(() => uploadMetaMedia(image.buffer, image.mimeType));
+  const headerImage = { mediaId, uploadedAt: new Date() };
+  await getDb().collection(CAMPAIGNS).doc(campaignId).update({ headerImage });
+  return { ...campaign, headerImage };
+}
+
+export async function refreshTemplateStatus(campaignId) {
+  const campaign = await getCampaign(campaignId);
+  if (!campaign) { const e = new Error('Campaña no encontrada'); e.status = 404; throw e; }
+  if (campaign.status !== 'pending_template') return campaign;
+  const { status, rejectedReason } = await syncTemplateStatus(campaign.templateName, campaign.language);
+  const update = {};
+  if (status === 'APPROVED') Object.assign(update, { status: 'draft', templateStatus: status });
+  else if (status === 'REJECTED') Object.assign(update, { status: 'template_rejected', templateStatus: status, templateRejectedReason: rejectedReason ?? null });
+  if (Object.keys(update).length === 0) return campaign;
+  await getDb().collection(CAMPAIGNS).doc(campaignId).update(update);
+  return { ...campaign, ...update };
 }
 
 export async function deleteCampaign(id) {
@@ -227,16 +354,6 @@ export async function deleteCampaign(id) {
   const batch = db.batch();
   snap.docs.forEach(d => batch.delete(d.ref));
   if (!snap.empty) await batch.commit();
-}
-
-function interpolate(template, contact, link) {
-  const pedidos = (contact.orderNumbers ?? []).map(n => `#${n}`).join(', ');
-  return (template ?? '')
-    .replace(/{{s*pedidos*}}/gi, pedidos)
-    .replace(/\{\{\s*nombre\s*\}\}/gi, contact.contactName || 'Cliente')
-    .replace(/\{\{\s*link\s*\}\}/gi, link ?? '')
-    .replace(/\{\{\s*pedidos\s*\}\}/gi, String(contact.tnOrderCount ?? 0))
-    .replace(/\{\{\s*gastado\s*\}\}/gi, contact.tnTotalSpent != null ? String(Math.round(contact.tnTotalSpent)) : '0');
 }
 
 /**
@@ -253,8 +370,18 @@ export async function sendCampaign(campaignId, publicBaseUrl) {
   const db = getDb();
   const campaign = await getCampaign(campaignId);
   if (!campaign) { const e = new Error('Campaña no encontrada'); e.status = 404; throw e; }
-  if (campaign.status !== 'draft') { const e = new Error('Esta campaña ya se envió'); e.status = 409; throw e; }
+  if (campaign.status !== 'draft') {
+    const STATUS_MESSAGES = {
+      pending_template: 'La plantilla todavía no fue aprobada por Meta',
+      template_rejected: 'Meta rechazó la plantilla de esta difusión',
+    };
+    const e = new Error(STATUS_MESSAGES[campaign.status] ?? 'Esta campaña ya se envió');
+    e.status = 409;
+    throw e;
+  }
+  assertSendable(campaign, { publicBaseUrl });
 
+  const trackedUrl = addUtm(campaign.targetUrl, { campaignSlug: slugCampaign(campaign.name) });
   const recipients = campaign.source === 'orders'
     ? (campaign.recipients ?? []).map(r => ({ ...r }))
     : (await resolveSegment(campaign.segment)).filter(c => c.channel === 'whatsapp');
@@ -276,24 +403,24 @@ export async function sendCampaign(campaignId, publicBaseUrl) {
       const sendId = sendDocId(campaignId, contact.contactId);
       try {
         let shortCode = null;
-        let link = campaign.targetUrl;
-        if (campaign.targetUrl && publicBaseUrl) {
-          shortCode = await createShortLink({ targetUrl: campaign.targetUrl, campaignId, contactId: contact.contactId });
+        let link = trackedUrl;
+        // linkMode null = campaña legacy: se comporta como antes (link si hay targetUrl)
+        if (campaign.targetUrl && publicBaseUrl && campaign.linkMode !== 'none') {
+          shortCode = await createShortLink({ targetUrl: trackedUrl, campaignId, contactId: contact.contactId });
           link = `${publicBaseUrl}/r/${shortCode}`;
         }
-        const params = campaign.paramsTemplate.map(tpl => interpolate(tpl, contact, link));
+        const { params, urlButtonParam, headerImageId } = buildRecipientMessage({ campaign, contact, link, shortCode });
 
-        await getOrCreateConversation(contact.contactId, 'whatsapp', contact.contactName);
+        await getOrCreateConversation(contact.contactId, 'whatsapp', contact.contactName, { broadcast: true });
         const msgId = crypto.randomUUID();
-        const templateText = params.filter(Boolean).length > 0
-          ? `[Difusión: ${campaign.templateName}] ${params.join(' | ')}`
-          : `[Difusión: ${campaign.templateName}]`;
-        await appendMessage(contact.contactId, { role: 'admin', content: templateText, msgId, msgStatus: 'sending', sentBy: campaign.createdBy });
+        const prefix = `[Difusión: ${campaign.templateName}]${headerImageId ? ' [Imagen]' : ''}`;
+        const templateText = params.filter(Boolean).length > 0 ? `${prefix} ${params.join(' | ')}` : prefix;
+        await appendMessage(contact.contactId, { role: 'admin', content: templateText, msgId, msgStatus: 'sending', sentBy: campaign.createdBy }, { broadcast: true });
 
         let sendError = null;
         let waMsgId = null;
         try {
-          waMsgId = await sendWhatsAppTemplate(contact.contactId, campaign.templateName, campaign.language, params);
+          waMsgId = await sendWhatsAppTemplate(contact.contactId, campaign.templateName, campaign.language, params, urlButtonParam, headerImageId);
         } catch (err) {
           sendError = err.response?.data?.error?.message ?? err.message;
         }
@@ -326,4 +453,131 @@ export async function sendCampaign(campaignId, publicBaseUrl) {
   })().catch(err => console.error('[campaign] Error en el envío en background:', err));
 
   return { ok: true, total: recipients.length };
+}
+
+/**
+ * "Enviar prueba": manda el mismo mensaje de la difusión a unos pocos números
+ * antes del envío real. No toca stats, SENDS ni el estado de la campaña, y el
+ * link corto se crea sin campaignId para que sus clicks no cuenten. Si el
+ * número ya es contacto, sale con sus datos reales; si no, con los fallbacks.
+ * Los números quedan guardados en la config para la próxima prueba.
+ */
+export async function sendCampaignTest(campaignId, phonesInput, { publicBaseUrl, sentBy }) {
+  const campaign = await getCampaign(campaignId);
+  if (!campaign) { const e = new Error('Campaña no encontrada'); e.status = 404; throw e; }
+  if (campaign.status !== 'draft') {
+    const e = new Error('La prueba se puede mandar cuando la plantilla ya está aprobada y antes del envío real');
+    e.status = 409;
+    throw e;
+  }
+  assertSendable(campaign, { publicBaseUrl });
+  const phones = parseTestPhones(phonesInput);
+
+  const db = getDb();
+  await db.collection('bot-entreno_config').doc('bot_config').set({ campaignTestPhones: phones }, { merge: true });
+
+  const trackedUrl = addUtm(campaign.targetUrl, { campaignSlug: slugCampaign(campaign.name), content: 'prueba' });
+  const customers = mergeContactsByPhone(await listCustomers({}));
+  const results = [];
+  for (const phone of phones) {
+    const known = customers.find(c => toWaContactId(c.contactId) === phone) ?? { contactId: phone, contactName: null };
+    const orderRecipient = (campaign.recipients ?? []).find(r => r.contactId === phone) ?? campaign.recipients?.[0];
+    const contact = orderRecipient ? { ...known, orderNumbers: orderRecipient.orderNumbers } : known;
+    let shortCode = null;
+    let link = trackedUrl;
+    if (campaign.targetUrl && publicBaseUrl && campaign.linkMode !== 'none') {
+      shortCode = await createShortLink({ targetUrl: trackedUrl, campaignId: null, contactId: phone });
+      link = `${publicBaseUrl}/r/${shortCode}`;
+    }
+    const { params, urlButtonParam, headerImageId } = buildRecipientMessage({ campaign, contact, link, shortCode });
+
+    await getOrCreateConversation(phone, 'whatsapp', contact.contactName);
+    const msgId = crypto.randomUUID();
+    const prefix = `[Prueba difusión: ${campaign.templateName}]${headerImageId ? ' [Imagen]' : ''}`;
+    const text = params.filter(Boolean).length > 0 ? `${prefix} ${params.join(' | ')}` : prefix;
+    await appendMessage(phone, { role: 'admin', content: text, msgId, msgStatus: 'sending', sentBy });
+
+    let error = null;
+    let waMsgId = null;
+    try {
+      waMsgId = await sendWhatsAppTemplate(phone, campaign.templateName, campaign.language, params, urlButtonParam, headerImageId);
+    } catch (err) {
+      error = err.response?.data?.error?.error_user_msg ?? err.response?.data?.error?.message ?? err.message;
+    }
+    await updateMessageStatus(phone, msgId, error ? 'error' : 'sent', waMsgId).catch(() => {});
+    results.push({ phone, ok: !error, error });
+    await new Promise(r => setTimeout(r, SEND_THROTTLE_MS));
+  }
+  return { results };
+}
+
+// ─────────────────────────── Ventas atribuidas ─────────────────────────────
+
+const MAX_STORED_BUYERS = 300;
+
+/**
+ * Cruza los destinatarios con sus pedidos de Tienda Nube (ver attribution.js)
+ * y guarda el resultado en la campaña.
+ */
+export async function computeCampaignAttribution(campaignId) {
+  const campaign = await getCampaign(campaignId);
+  if (!campaign) { const e = new Error('Campaña no encontrada'); e.status = 404; throw e; }
+  if (!['sending', 'sent'].includes(campaign.status)) {
+    const e = new Error('Las ventas se calculan cuando la difusión ya se envió'); e.status = 409; throw e;
+  }
+  const sends = await getCampaignSends(campaignId);
+
+  // Pedidos pagados de TN desde el primer envío: dan la hora exacta (las fichas
+  // viejas guardan solo el día) y cubren a quien no tiene ficha o la tiene vieja.
+  const orderTimes = new Map();
+  let paid = [];
+  const firstSentMs = Math.min(...sends.map(s => s.sentAt?.toDate?.()?.getTime() ?? Infinity));
+  if (Number.isFinite(firstSentMs)) {
+    paid = await getPaidOrdersSince(new Date(firstSentMs - 24 * 60 * 60 * 1000), { maxPages: 30 })
+      .catch(err => { console.error('[attribution] No se pudieron traer los pedidos de TN:', err.message); return []; });
+    for (const o of paid) if (o.created_at) orderTimes.set(String(o.number), o.created_at);
+  }
+
+  // A diferencia de ALTORANCHO, ENTRENO no tiene sync nocturno de fichas, y
+  // en el modo "pedidos" el destinatario puede ni tener ficha: los pedidos
+  // pagados desde el envío se suman a mano, por teléfono, a cada destinatario.
+  const customersById = new Map();
+  for (const c of mergeContactsByPhone(await listCustomers({}, { withOrders: true }))) customersById.set(c.contactId, c);
+  const recipientIds = new Set(sends.map(s => s.contactId));
+  for (const o of paid) {
+    const ids = new Set([o.contact_phone, o.billing_phone, o.customer?.phone, o.shipping_address?.phone]
+      .filter(Boolean).map(p => toWaContactId(p)).filter(id => id && recipientIds.has(id)));
+    for (const id of ids) {
+      const c = customersById.get(id) ?? { contactId: id, tnOrders: [] };
+      const tnOrders = [...(c.tnOrders ?? [])]; // copia: listCustomers devuelve docs cacheados
+      if (!tnOrders.some(x => String(x.number) === String(o.number))) {
+        tnOrders.push({
+          number: o.number, date: o.created_at?.split('T')[0] ?? null, createdAt: o.created_at ?? null,
+          status: o.status ?? null, paymentStatus: o.payment_status, total: o.total,
+        });
+      }
+      customersById.set(id, { ...c, tnOrders });
+    }
+  }
+
+  const { buyers, summary } = attributeOrders({ sends, customersById, windowDays: ATTRIBUTION_WINDOW_DAYS, orderTimes });
+  const attribution = {
+    ...summary,
+    windowDays: ATTRIBUTION_WINDOW_DAYS,
+    computedAt: new Date(),
+    buyersList: buyers.slice(0, MAX_STORED_BUYERS),
+  };
+  await getDb().collection(CAMPAIGNS).doc(campaignId).update({ attribution });
+  return { ...campaign, attribution };
+}
+
+/** Cron nocturno: recalcula las difusiones enviadas dentro de la ventana (+1 día de margen). */
+export async function refreshRecentAttributions() {
+  const since = new Date(Date.now() - (ATTRIBUTION_WINDOW_DAYS + 1) * 24 * 60 * 60 * 1000);
+  const snap = await getDb().collection(CAMPAIGNS).where('sentAt', '>=', since).get();
+  for (const doc of snap.docs) {
+    if (!['sending', 'sent'].includes(doc.data().status)) continue;
+    await computeCampaignAttribution(doc.id)
+      .catch(err => console.error(`[attribution] Error en la campaña ${doc.id}:`, err.message));
+  }
 }

@@ -7,7 +7,9 @@ const COLLECTION = 'bot-entreno_conversations';
 // 'urgent' is now a boolean flag (data.urgent), not a status
 // Legacy docs with status === 'urgent' are treated as status: 'bot', urgent: true
 
-export async function getOrCreateConversation(contactId, channel, contactName = null) {
+// broadcast: la crea una difusión. Sin updatedAt no entra en el listado del
+// panel (orderBy updatedAt) hasta que el cliente responda.
+export async function getOrCreateConversation(contactId, channel, contactName = null, { broadcast = false } = {}) {
   const db = getDb();
   const docRef = db.collection(COLLECTION).doc(contactId);
   const doc = await docRef.get();
@@ -33,7 +35,7 @@ export async function getOrCreateConversation(contactId, channel, contactName = 
     consecutiveClientMessages: 0,
     lastClientMessageAt: null,
     createdAt: new Date(),
-    updatedAt: new Date(),
+    ...(broadcast ? {} : { updatedAt: new Date() }),
   };
 
   await docRef.set(newConversation);
@@ -72,17 +74,23 @@ function updateConversationTx(contactId, mutate) {
   return current;
 }
 
-export async function appendMessage(contactId, message) {
-  await updateConversationTx(contactId, doc => buildAppendUpdate(doc, contactId, message));
+// broadcast: mensaje de una difusión. Queda en el historial del chat pero NO
+// toca updatedAt (si no, una difusión de miles de contactos llena las 200
+// conversaciones recientes del panel y los chats reales desaparecen) ni las
+// métricas de espera (no cuenta como respuesta del equipo).
+export async function appendMessage(contactId, message, { broadcast = false } = {}) {
+  await updateConversationTx(contactId, doc => buildAppendUpdate(doc, contactId, message, { broadcast }));
 }
 
-function buildAppendUpdate(doc, contactId, message) {
+function buildAppendUpdate(doc, contactId, message, { broadcast = false } = {}) {
   const docData = doc.exists ? doc.data() : {};
   const current = docData.messages ?? [];
   const { messageId, ...rest } = message;
   const stored = { ...rest, timestamp: new Date() };
   if (message.role === 'user' && messageId) stored.waMsgId = messageId;
   const updated = [...current, stored].slice(-200);
+
+  if (broadcast) return { messages: updated, lastBroadcastAt: new Date() };
 
   const CRITICAL_THRESHOLD = 4;
 
@@ -387,4 +395,16 @@ export async function searchConversations(query) {
     .map(({ doc, data }) => mapConversationDoc(doc, data))
     .sort((a, b) => tsToMs(b.updatedAt) - tsToMs(a.updatedAt))
     .slice(0, 100);
+}
+
+/** Ids de las conversaciones donde el cliente escribió en las últimas `hours`
+    horas. Query de rango sobre un solo campo (no pide índice compuesto) y con
+    select() para no bajar el historial de mensajes de cada chat. */
+export async function getRecentClientContactIds(hours) {
+  const cutoff = new Date(Date.now() - hours * 3600 * 1000);
+  const snap = await getDb().collection(COLLECTION)
+    .where('lastClientMessageAt', '>=', cutoff)
+    .select('channel')
+    .get();
+  return new Set(snap.docs.map(d => d.id));
 }

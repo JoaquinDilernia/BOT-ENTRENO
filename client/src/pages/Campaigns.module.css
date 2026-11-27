@@ -33,11 +33,11 @@
   border: 1px solid var(--color-border);
   border-radius: var(--radius-lg);
   padding: var(--space-6);
-  box-shadow: var(--shadow-xs);
+
   display: flex;
   flex-direction: column;
   gap: var(--space-4);
-  max-width: 640px;
+  max-width: 1040px;
 }
 .formTitle { font-size: var(--font-size-md); font-weight: 600; color: var(--color-text); margin: 0; }
 
@@ -76,6 +76,17 @@
 .segmentRow .input { flex: 1; }
 
 .tagFilterRow { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-block-start: var(--space-2); }
+
+.ordersFilterLabel {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-block-start: var(--space-2);
+  font-size: var(--font-size-sm);
+  color: var(--color-text);
+  cursor: pointer;
+  width: fit-content;
+}
 .tagChip {
   padding: 3px 10px;
   border-radius: var(--radius-full);
@@ -133,7 +144,7 @@
   border: 1px solid var(--color-border);
   border-radius: var(--radius-lg);
   padding: var(--space-6);
-  box-shadow: var(--shadow-xs);
+
   display: flex;
   flex-direction: column;
   gap: var(--space-5);
@@ -168,7 +179,7 @@
   border: 1px solid var(--color-border);
   border-radius: var(--radius-lg);
   overflow: hidden;
-  box-shadow: var(--shadow-xs);
+
 }
 .tableHead {
   display: grid;
@@ -177,11 +188,11 @@
   padding: var(--space-2) var(--space-5);
   background: var(--color-surface-alt);
   border-bottom: 1px solid var(--color-border);
-  font-size: var(--font-size-xs);
+  font-size: var(--font-size-sm);
   font-weight: 600;
   color: var(--color-text-muted);
-  text-transform: uppercase;
-  letter-spacing: 0.5px;
+
+
 }
 .tableRow {
   display: grid;
@@ -240,17 +251,7 @@
   .tableRow { grid-template-columns: 1fr; gap: var(--space-2); }
 }
 
-.ordersFilterLabel {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin-block-start: var(--space-2);
-  font-size: var(--font-size-sm);
-  color: var(--color-text);
-  cursor: pointer;
-  width: fit-content;
-}
-
+/* ---- Segmentación avanzada por compras ---- */
 .advPanel {
   display: flex;
   flex-direction: column;
@@ -261,7 +262,7 @@
   border: 1px solid var(--color-border);
   border-radius: var(--radius-md);
 }
-.advTitle { font-size: var(--font-size-xs); font-weight: 600; color: var(--color-text-muted); margin: 0; text-transform: uppercase; letter-spacing: 0.5px; }
+.advTitle { font-size: var(--font-size-sm); font-weight: 600; color: var(--color-text-muted); margin: 0;}
 .advRow { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .advLabel { font-size: var(--font-size-sm); color: var(--color-text-muted); }
 .advInput {
@@ -277,6 +278,20 @@
 }
 .advInput:focus { border-color: var(--color-primary-light); }
 .advInputWide { width: 180px; }
+
+/* ---- Composer: elegir plantilla vs crear nueva ---- */
+.modeSwitch { display: flex; gap: var(--space-2); flex-wrap: wrap; }
+.composeGrid { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: var(--space-4); align-items: start; }
+.composeMain { display: flex; flex-direction: column; gap: var(--space-4); min-width: 0; }
+@media (max-width: 900px) { .composeGrid { grid-template-columns: 1fr; } }
+.statusRejected { background: var(--color-surface-alt); color: var(--color-error); border: 1px solid var(--color-error); }
+.imageRow { display: flex; align-items: center; gap: var(--space-3); }
+.imageThumb { width: 96px; height: 96px; object-fit: cover; border-radius: var(--radius-md); border: 1px solid var(--color-border); }
+.testBox { display: flex; flex-direction: column; gap: var(--space-2); padding: var(--space-4); border: 1px dashed var(--color-border); border-radius: var(--radius-md); background: var(--color-surface-alt); }
+.testBox > button { align-self: flex-start; }
+.testResults { list-style: none; margin: 0; padding: 0; font-size: var(--font-size-sm); display: flex; flex-direction: column; gap: var(--space-1); }
+.testOk { color: var(--color-status-resolved); }
+.testFail { color: var(--color-error); }
 
 /* ── Destinatarios: elegir pedidos de Tienda Nube ── */
 .modeToggle { display: flex; gap: var(--space-2); flex-wrap: wrap; }

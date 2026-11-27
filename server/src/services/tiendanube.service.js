@@ -243,7 +243,7 @@ export async function getPaidOrdersSince(since, { maxPages = 10 } = {}) {
       ({ data } = await client.get('/orders', {
         params: {
           payment_status: 'paid', created_at_min: since.toISOString(), per_page: 200, page,
-          fields: 'id,number,created_at,payment_status,total,customer,contact_phone,billing_phone,shipping_address,products,owner_note',
+          fields: 'id,number,created_at,status,payment_status,total,customer,contact_phone,billing_phone,shipping_address,products,owner_note',
         },
       }));
     } catch (err) {

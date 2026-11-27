@@ -27,6 +27,7 @@ import { seedAreasIfNeeded } from './services/area.service.js';
 import { requireAuth, requireAtLeastAtencionCliente } from './middleware/requireAuth.js';
 import { reconcileBotCarts } from './services/botCart.service.js';
 import { closeIdleBotConversations } from './services/botAutoClose.js';
+import { refreshRecentAttributions } from './services/campaign.service.js';
 
 const app = express();
 const PORT = process.env.PORT || 3001;
@@ -53,7 +54,8 @@ app.use(morgan('dev'));
 
 // Raw body para validación de firma Meta (debe ir antes del JSON parser)
 app.use('/api/webhook', express.raw({ type: 'application/json' }));
-app.use(express.json());
+// 1mb: una difusión a 2000 pedidos elegidos pesa ~140 KB (el default es 100 KB).
+app.use(express.json({ limit: '1mb' }));
 
 // Routes (public)
 app.use('/api/webhook', webhookRoutes);
@@ -119,5 +121,11 @@ setInterval(runCartReconcile, 60 * 60 * 1000);
 const runAutoClose = () => closeIdleBotConversations().catch(err => console.error('[autoClose] Error:', err.message));
 setTimeout(runAutoClose, 2 * 60 * 1000);
 setInterval(runAutoClose, 30 * 60 * 1000);
+
+// Cada 6 h: recalcula las ventas atribuidas a las difusiones de los últimos
+// 8 días (cruza con los pedidos pagados de Tienda Nube desde el envío).
+const runAttribution = () => refreshRecentAttributions().catch(err => console.error('[attribution] Error:', err.message));
+setTimeout(runAttribution, 5 * 60 * 1000);
+setInterval(runAttribution, 6 * 60 * 60 * 1000);
 
 export default app;
