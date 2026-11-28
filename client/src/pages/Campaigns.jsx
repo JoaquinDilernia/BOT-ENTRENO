@@ -8,14 +8,19 @@ import AttributionPanel from '../components/Campaigns/AttributionPanel';
 import { formatArs } from '../utils/costEstimate';
 import { renderPreview } from '../utils/templateVars';
 import CampaignOrderPicker from './CampaignOrderPicker';
+import { errorLabel, isRetryableSend } from '../utils/campaignErrors';
 
-const STATUS_LABEL = { pending_template: 'Esperando aprobación', template_rejected: 'Plantilla rechazada', draft: 'Borrador', sending: 'Enviando…', sent: 'Enviada' };
-const STATUS_CLASS = { pending_template: 'statusSending', template_rejected: 'statusRejected', draft: 'statusDraft', sending: 'statusSending', sent: 'statusSent' };
+const STATUS_LABEL = { pending_template: 'Esperando aprobación', template_rejected: 'Plantilla rechazada', draft: 'Borrador', sending: 'Enviando…', sent: 'Enviada', paused: 'Pausada' };
+const STATUS_CLASS = { pending_template: 'statusSending', template_rejected: 'statusRejected', draft: 'statusDraft', sending: 'statusSending', sent: 'statusSent', paused: 'statusRejected' };
+const PAUSE_REASON = {
+  spam_limit: 'Meta empezó a rechazar por límite anti-spam (131048) y la difusión se frenó sola para no quemar al resto.',
+  manual: 'La pausaste a mano.',
+};
 const EMPTY_SEGMENT = { q: '', channel: '', tags: [], hasOrders: false, spentMin: '', spentMonths: '12', product: '', productMonths: '12', orderCountMin: '', lastOrderMaxDays: '', lastOrderMinDays: '', excludeRecentChatHours: '', excludeBroadcastDays: '', randomLimit: '' };
 // mode = de dónde sale el mensaje (plantilla aprobada / nueva);
 // recipientMode = a quién va (pedidos elegidos de Tienda Nube / segmento).
 const DEFAULT_FORM = { name: '', mode: 'existing', recipientMode: 'orders', templateId: '', targetUrl: '', segment: { ...EMPTY_SEGMENT } };
-const SEND_STATUS_LABEL = { sending: 'Enviando', sent: 'Enviado', delivered: 'Entregado', read: 'Leído', error: 'Error' };
+const SEND_STATUS_LABEL = { sending: 'Enviando', sent: 'Enviado', delivered: 'Entregado', read: 'Leído', error: 'Error', not_sent: 'No enviado' };
 const DELETABLE = new Set(['draft', 'pending_template', 'template_rejected']);
 
 function formatDate(ts) {
@@ -288,8 +293,8 @@ export default function Campaigns() {
 
   async function handleSend() {
     if (!detail) return;
-    const count = detail.campaign.source === 'orders'
-      ? (detail.campaign.recipients?.length ?? 0)
+    const count = Array.isArray(detail.campaign.recipients)
+      ? detail.campaign.recipients.length
       : (preview?.whatsappCount ?? detail.campaign.stats.total);
     if (!confirm(`¿Mandar "${detail.campaign.name}" a ${count} contactos? No se puede deshacer.`)) return;
     setSending(true);
@@ -304,6 +309,26 @@ export default function Campaigns() {
     } finally {
       setSending(false);
     }
+  }
+
+  async function handlePause() {
+    if (!detail || !confirm('¿Pausar la difusión? A los que faltan no se les manda (después podés reintentarlos).')) return;
+    const res = await authFetch(BASE_URL + `/api/campaigns/${detail.campaign.id}/pause`, { method: 'POST' });
+    const data = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+    if (!res.ok) return alert(`No se pudo pausar: ${data.error}`);
+    await openDetail(detail.campaign);
+    await load();
+  }
+
+  async function handleRetry(limit) {
+    if (!detail) return;
+    const res = await authFetch(BASE_URL + `/api/campaigns/${detail.campaign.id}/retry`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ limit }),
+    });
+    const data = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+    if (!res.ok) return alert(`No se pudo crear el reintento: ${data.error}`);
+    await load();
+    await openDetail(data.campaign); // queda en borrador: se revisa y se manda con el botón de siempre
   }
 
   async function handleDelete(c) {
@@ -609,6 +634,22 @@ export default function Campaigns() {
               <Stat label="Clicks" value={detail.campaign.stats.clicked} tone="success" />
             </div>
 
+            {detail.campaign.status === 'paused' && (
+              <p className={styles.error}>
+                ⏸ Pausada. {PAUSE_REASON[detail.campaign.pausedReason] ?? ''}
+                {detail.campaign.stats.notSent ? ` Quedaron ${detail.campaign.stats.notSent} sin mandar.` : ''}
+              </p>
+            )}
+            {detail.campaign.retryFrom && (
+              <p className={styles.hint}>🔁 Reintento de una difusión anterior: va solo a los que fallaron por algo temporal.</p>
+            )}
+
+            <ErrorBreakdown sends={detail.sends ?? []} />
+
+            {['sent', 'paused'].includes(detail.campaign.status) && (
+              <RetryBox sends={detail.sends ?? []} onRetry={handleRetry} />
+            )}
+
             <RecipientList detail={detail} />
 
             {detail.campaign.status === 'pending_template' && (
@@ -667,9 +708,12 @@ export default function Campaigns() {
               </button>
             )}
             {detail.campaign.status === 'sending' && (
-              <p className={styles.hint}>Enviando… esto se actualiza solo cada pocos segundos.</p>
+              <div className={styles.imageRow}>
+                <p className={styles.hint}>Enviando… esto se actualiza solo cada pocos segundos. Si Meta empieza a rechazar por límite anti-spam, se pausa sola.</p>
+                <button type="button" className={styles.btnSecondary} onClick={handlePause}>⏸ Pausar</button>
+              </div>
             )}
-            {['sending', 'sent'].includes(detail.campaign.status) && (
+            {['sending', 'sent', 'paused'].includes(detail.campaign.status) && (
               <AttributionPanel
                 campaign={detail.campaign}
                 onUpdated={campaign => {
@@ -724,8 +768,8 @@ export default function Campaigns() {
 function RecipientList({ detail }) {
   const { campaign, sends = [] } = detail;
   const sendsById = new Map(sends.map(s => [s.contactId, s]));
-  const rows = campaign.source === 'orders'
-    ? (campaign.recipients ?? []).map(r => ({ ...r, ...(sendsById.get(r.contactId) ?? {}) }))
+  const rows = Array.isArray(campaign.recipients)
+    ? campaign.recipients.map(r => ({ ...r, ...(sendsById.get(r.contactId) ?? {}) }))
     : sends;
   if (rows.length === 0) return null;
   return (
@@ -744,9 +788,65 @@ function RecipientList({ detail }) {
             <span className={styles.muted}>+{r.contactId}</span>
             <span className={r.status === 'error' ? styles.error : styles.muted} title={r.error ?? ''}>
               {r.status ? (SEND_STATUS_LABEL[r.status] ?? r.status) : 'Pendiente'}
+              {r.status === 'error' && r.errorCode ? ` · ${errorLabel(r.errorCode)}` : ''}
+              {r.retriedIn ? ' · reintentado' : ''}
             </span>
           </div>
         ))}
+      </div>
+    </div>
+  );
+}
+
+/** Por qué fallaron, agrupado por código de Meta. */
+function ErrorBreakdown({ sends }) {
+  const counts = new Map();
+  for (const s of sends) {
+    if (s.status !== 'error') continue;
+    const key = s.errorCode ?? '';
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  if (counts.size === 0) return null;
+  const rows = [...counts.entries()].sort((a, b) => b[1] - a[1]);
+  return (
+    <div className={styles.recipients}>
+      <p className={styles.label}>Motivos de los fallos</p>
+      <ul className={styles.testResults}>
+        {rows.map(([code, n]) => (
+          <li key={code || 'none'} className={styles.testFail}>
+            {n} · {code ? `${errorLabel(code)} (${code})` : 'Sin detalle de Meta'}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+/** Arma un borrador nuevo para los que fallaron por algo temporal, en tandas. */
+function RetryBox({ sends, onRetry }) {
+  const retryable = sends.filter(isRetryableSend).length;
+  const [limit, setLimit] = useState(1000);
+  const [busy, setBusy] = useState(false);
+  if (retryable === 0) return null;
+  const n = Math.min(Math.max(1, Number(limit) || 1), retryable, 2000);
+  return (
+    <div className={styles.testBox}>
+      <label className={styles.label}>Reintentar fallidos</label>
+      <p className={styles.hint}>
+        {retryable} destinatarios fallaron por algo temporal (límite anti-spam de Meta, etc.) o quedaron sin mandar.
+        Conviene mandarlos de a tandas (~1000 por día): si se manda todo junto, Meta vuelve a frenar el número.
+        Se crea una difusión nueva en borrador con la misma plantilla; la revisás y la mandás con el botón de siempre.
+      </p>
+      <div className={styles.imageRow}>
+        <input className={styles.input} type="number" min={1} max={2000} value={limit} onChange={e => setLimit(e.target.value)} style={{ maxWidth: 120 }} />
+        <button
+          type="button"
+          className={styles.btnSecondary}
+          disabled={busy}
+          onClick={async () => { setBusy(true); try { await onRetry(n); } finally { setBusy(false); } }}
+        >
+          {busy ? 'Creando…' : `🔁 Crear reintento para ${n}`}
+        </button>
       </div>
     </div>
   );

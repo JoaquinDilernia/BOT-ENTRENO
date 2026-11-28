@@ -10,6 +10,7 @@ import { validateComposer, buildRecipientMessage, assertSendable, parseTestPhone
 import { toWaContactId } from './phone.js';
 import { getPaidOrdersSince } from './tiendanube.service.js';
 import { addUtm, slugCampaign, attributeOrders, ATTRIBUTION_WINDOW_DAYS } from './attribution.js';
+import { SPAM_LIMIT_CODE, PAUSE_CHECK_EVERY, shouldPauseForSpam, syncErrorCode, isRetryableSend } from './campaignErrors.js';
 
 const CAMPAIGNS = 'bot-entreno_campaigns';
 const SENDS = 'bot-entreno_campaign_sends';
@@ -78,7 +79,7 @@ async function markSendClicked(campaignId, contactId) {
     de la actualización normal de la conversación — un waMsgId de campaña no
     está en ninguna conversación en particular indexable por contactId como
     las respuestas 1 a 1, así que acá sí hace falta una query por campo. */
-export async function updateCampaignSendStatusByWaMsgId(waMsgId, status) {
+export async function updateCampaignSendStatusByWaMsgId(waMsgId, status, { errorCode = null, error = null } = {}) {
   const db = getDb();
   const snap = await db.collection(SENDS).where('waMsgId', '==', waMsgId).limit(1).get();
   if (snap.empty) return;
@@ -87,12 +88,22 @@ export async function updateCampaignSendStatusByWaMsgId(waMsgId, status) {
   const RANK = { sent: 1, delivered: 2, read: 3 };
   if (status !== 'error' && (RANK[status] ?? 0) < (RANK[current.status] ?? 0)) return;
   const update = { status };
+  if (status === 'error') {
+    if (errorCode) update.errorCode = String(errorCode);
+    if (error) update.error = String(error).slice(0, 300);
+  }
   if (status === 'delivered' && !current.deliveredAt) update.deliveredAt = new Date();
   if (status === 'read' && !current.readAt) update.readAt = new Date();
   await ref.update(update);
   if (['delivered', 'read', 'error'].includes(status) && current.status !== status) {
     const statKey = status === 'error' ? 'failed' : status;
-    await db.collection(CAMPAIGNS).doc(current.campaignId).update({ [`stats.${statKey}`]: inc(1) });
+    const campaignUpdate = { [`stats.${statKey}`]: inc(1) };
+    if (status === 'error' && errorCode) {
+      campaignUpdate[`stats.errorCodes.${errorCode}`] = inc(1);
+      // El loop de envío mira este contador para frenar la campaña (ver sendCampaign).
+      if (String(errorCode) === SPAM_LIMIT_CODE) campaignUpdate['stats.spamLimit'] = inc(1);
+    }
+    await db.collection(CAMPAIGNS).doc(current.campaignId).update(campaignUpdate);
   }
 }
 
@@ -369,6 +380,16 @@ export async function refreshTemplateStatus(campaignId) {
 
 export async function deleteCampaign(id) {
   const db = getDb();
+  const campaign = await getCampaign(id);
+  // Reintento borrado sin mandar: sus destinatarios vuelven a quedar disponibles.
+  if (campaign?.retryFrom) {
+    const marked = await db.collection(SENDS).where('retriedIn', '==', id).get();
+    for (let i = 0; i < marked.docs.length; i += 400) {
+      const batch = db.batch();
+      marked.docs.slice(i, i + 400).forEach(d => batch.update(d.ref, { retriedIn: null }));
+      await batch.commit();
+    }
+  }
   await db.collection(CAMPAIGNS).doc(id).delete();
   const snap = await db.collection(SENDS).where('campaignId', '==', id).get();
   const batch = db.batch();
@@ -402,8 +423,9 @@ export async function sendCampaign(campaignId, publicBaseUrl) {
   assertSendable(campaign, { publicBaseUrl });
 
   const trackedUrl = addUtm(campaign.targetUrl, { campaignSlug: slugCampaign(campaign.name) });
-  const recipients = campaign.source === 'orders'
-    ? (campaign.recipients ?? []).map(r => ({ ...r }))
+  // Lista fija (pedidos elegidos o reintento) o segmento resuelto en el momento.
+  const recipients = Array.isArray(campaign.recipients)
+    ? campaign.recipients.map(r => ({ ...r }))
     : (await resolveSegmentRecipients(campaign.segment)).recipients;
 
   await db.collection(CAMPAIGNS).doc(campaignId).update({
@@ -415,7 +437,24 @@ export async function sendCampaign(campaignId, publicBaseUrl) {
   // Se dispara en segundo plano — el request HTTP que crea/manda la campaña
   // no espera a que termine de mandarle a todos (puede ser una lista larga).
   (async () => {
-    for (const contact of recipients) {
+    let pausedReason = null;
+    for (let i = 0; i < recipients.length; i++) {
+      const contact = recipients[i];
+      // Freno: Meta avisa los 131048 por webhook (async) y el webhook los
+      // cuenta en la campaña; también se puede pausar a mano desde el panel.
+      if (i > 0 && i % PAUSE_CHECK_EVERY === 0) {
+        const fresh = await getCampaign(campaignId).catch(() => null);
+        if (fresh?.status === 'paused') pausedReason = fresh.pausedReason ?? 'manual';
+        else if (shouldPauseForSpam(fresh)) pausedReason = 'spam_limit';
+        if (pausedReason) {
+          await markNotSent(campaignId, recipients.slice(i));
+          await db.collection(CAMPAIGNS).doc(campaignId).update({
+            status: 'paused', pausedReason, pausedAt: new Date(), 'stats.notSent': recipients.length - i,
+          });
+          console.warn(`[campaign] ${campaignId} pausada (${pausedReason}) con ${recipients.length - i} sin mandar`);
+          return;
+        }
+      }
       // El id del cliente ya debería estar canónico, pero lo forzamos igual:
       // si la difusión crea la conversación con un formato distinto al que
       // usa el webhook entrante, la respuesta del cliente cae en otro chat.
@@ -438,11 +477,13 @@ export async function sendCampaign(campaignId, publicBaseUrl) {
         await appendMessage(contact.contactId, { role: 'admin', content: templateText, msgId, msgStatus: 'sending', sentBy: campaign.createdBy }, { broadcast: true });
 
         let sendError = null;
+        let sendErrorCode = null;
         let waMsgId = null;
         try {
           waMsgId = await sendWhatsAppTemplate(contact.contactId, campaign.templateName, campaign.language, params, urlButtonParam, headerImageId);
         } catch (err) {
           sendError = err.response?.data?.error?.message ?? err.message;
+          sendErrorCode = syncErrorCode(err);
         }
         await updateMessageStatus(contact.contactId, msgId, sendError ? 'error' : 'sent', waMsgId).catch(() => {});
 
@@ -452,10 +493,12 @@ export async function sendCampaign(campaignId, publicBaseUrl) {
           waMsgId: waMsgId ?? null, shortCode,
           status: sendError ? 'error' : 'sent',
           error: sendError ?? null,
+          errorCode: sendErrorCode,
           sentAt: new Date(), deliveredAt: null, readAt: null, clickedAt: null,
         });
         await db.collection(CAMPAIGNS).doc(campaignId).update({
           [sendError ? 'stats.failed' : 'stats.sent']: inc(1),
+          ...(sendErrorCode && { [`stats.errorCodes.${sendErrorCode}`]: inc(1) }),
         });
       } catch (err) {
         console.error(`[campaign] Error mandándole a ${contact.contactId}:`, err.message);
@@ -473,6 +516,83 @@ export async function sendCampaign(campaignId, publicBaseUrl) {
   })().catch(err => console.error('[campaign] Error en el envío en background:', err));
 
   return { ok: true, total: recipients.length };
+}
+
+/** Deja registrados a los que no se les mandó por la pausa (para reintentar). */
+async function markNotSent(campaignId, contacts) {
+  const db = getDb();
+  for (let i = 0; i < contacts.length; i += 400) {
+    const batch = db.batch();
+    for (const c of contacts.slice(i, i + 400)) {
+      const contactId = toWaContactId(c.contactId) ?? c.contactId;
+      batch.set(db.collection(SENDS).doc(sendDocId(campaignId, contactId)), {
+        campaignId, contactId, contactName: c.contactName ?? null, orderNumbers: c.orderNumbers ?? null,
+        waMsgId: null, shortCode: null, status: 'not_sent', error: null, errorCode: null,
+        sentAt: null, deliveredAt: null, readAt: null, clickedAt: null,
+      });
+    }
+    await batch.commit();
+  }
+}
+
+/** Pausa manual: el loop lo ve en el próximo chequeo y marca el resto como no enviado. */
+export async function pauseCampaign(campaignId) {
+  const campaign = await getCampaign(campaignId);
+  if (!campaign) { const e = new Error('Campaña no encontrada'); e.status = 404; throw e; }
+  if (campaign.status !== 'sending') { const e = new Error('Sólo se puede pausar una difusión que se está enviando'); e.status = 409; throw e; }
+  await getDb().collection(CAMPAIGNS).doc(campaignId).update({ status: 'paused', pausedReason: 'manual', pausedAt: new Date() });
+  return { ...campaign, status: 'paused', pausedReason: 'manual' };
+}
+
+const MAX_RETRY_BATCH = 2000;
+
+/**
+ * Crea una difusión NUEVA (borrador) con la misma plantilla/imagen/link, para
+ * los destinatarios que fallaron por algo temporal (límite anti-spam, etc.) o
+ * que quedaron sin mandar por una pausa. Con `limit` toma sólo una tanda; a
+ * los elegidos se les marca `retriedIn` así la próxima tanda sigue con el resto.
+ */
+export async function createRetryCampaign(campaignId, { limit, createdBy } = {}) {
+  const db = getDb();
+  const campaign = await getCampaign(campaignId);
+  if (!campaign) { const e = new Error('Campaña no encontrada'); e.status = 404; throw e; }
+  if (!['sent', 'paused'].includes(campaign.status)) {
+    const e = new Error('Sólo se pueden reintentar difusiones ya enviadas o pausadas'); e.status = 409; throw e;
+  }
+  const snap = await db.collection(SENDS).where('campaignId', '==', campaignId).get();
+  const retryable = snap.docs.filter(d => isRetryableSend(d.data()));
+  if (retryable.length === 0) { const e = new Error('No hay destinatarios para reintentar'); e.status = 400; throw e; }
+  const n = Math.min(Math.floor(Number(limit)) || MAX_RETRY_BATCH, MAX_RETRY_BATCH);
+  const chosen = retryable.slice(0, n);
+
+  const baseName = campaign.name.replace(/ \(reintento \d+\)$/, '');
+  const prevRetries = (await db.collection(CAMPAIGNS).where('retryOf', '==', campaign.retryOf ?? campaignId).get()).size;
+  const doc = {
+    ...buildCampaignDoc({
+      name: `${baseName} (reintento ${prevRetries + 1})`,
+      templateName: campaign.templateName, language: campaign.language, category: campaign.category,
+      paramsTemplate: campaign.paramsTemplate, targetUrl: campaign.targetUrl, segment: campaign.segment,
+      createdBy, varOrder: campaign.varOrder, linkMode: campaign.linkMode,
+      templateHasImage: campaign.templateHasImage, headerImage: campaign.headerImage ?? null,
+      orderRecipients: {
+        recipients: chosen.map(d => {
+          const s = d.data();
+          return { contactId: s.contactId, contactName: s.contactName ?? null, orderNumbers: s.orderNumbers ?? [], channel: 'whatsapp' };
+        }),
+        skipped: [],
+      },
+    }),
+    source: 'retry',
+    retryOf: campaign.retryOf ?? campaignId,
+    retryFrom: campaignId,
+  };
+  const ref = await db.collection(CAMPAIGNS).add(doc);
+  for (let i = 0; i < chosen.length; i += 400) {
+    const batch = db.batch();
+    chosen.slice(i, i + 400).forEach(d => batch.update(d.ref, { retriedIn: ref.id }));
+    await batch.commit();
+  }
+  return { campaign: { id: ref.id, ...doc }, remaining: retryable.length - chosen.length };
 }
 
 /**

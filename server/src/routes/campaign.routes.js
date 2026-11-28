@@ -11,6 +11,8 @@ import {
   deleteCampaign,
   sendCampaign,
   sendCampaignTest,
+  pauseCampaign,
+  createRetryCampaign,
   computeCampaignAttribution,
   resolveSegment,
   resolveSegmentRecipients,
@@ -134,6 +136,23 @@ router.post('/:id/send', async (req, res) => {
     // sin link corto trackeable (ver campaign.service.js:sendCampaign).
     const result = await sendCampaign(req.params.id, publicBaseUrl());
     res.json(result);
+  } catch (err) {
+    res.status(err.status ?? 500).json({ error: err.message });
+  }
+});
+
+router.post('/:id/pause', async (req, res) => {
+  try {
+    res.json({ campaign: await pauseCampaign(req.params.id) });
+  } catch (err) {
+    res.status(err.status ?? 500).json({ error: err.message });
+  }
+});
+
+// Crea una difusión nueva (borrador) para los que fallaron por algo temporal.
+router.post('/:id/retry', async (req, res) => {
+  try {
+    res.status(201).json(await createRetryCampaign(req.params.id, { limit: req.body?.limit, createdBy: req.agent?.email ?? null }));
   } catch (err) {
     res.status(err.status ?? 500).json({ error: err.message });
   }

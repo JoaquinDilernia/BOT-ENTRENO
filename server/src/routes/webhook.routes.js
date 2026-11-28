@@ -66,7 +66,7 @@ router.post('/', async (req, res) => {
           updateMessageStatusByWaMsgId(recipientId, waMsgId, mapped, msgError).catch(err =>
             console.error('[webhook] Error actualizando estado de mensaje:', err.message)
           );
-          updateCampaignSendStatusByWaMsgId(waMsgId, mapped).catch(err =>
+          updateCampaignSendStatusByWaMsgId(waMsgId, mapped, { errorCode: errors?.[0]?.code ?? null, error: msgError }).catch(err =>
             console.error('[webhook] Error actualizando estado de difusión:', err.message)
           );
         }
